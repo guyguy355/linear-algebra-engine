@@ -1,43 +1,34 @@
 # MatrixLab
 
-**A concurrent matrix-expression engine with a performance playground.**
+MatrixLab reads a matrix expression from JSON, evaluates it on a hand-written thread pool,
+and writes the result back to JSON. It started as assignment 2 in the SPL course at BGU, which
+I did with Itay Erenreich. Later I went back to it, fixed the concurrency bugs I could find,
+added regression tests and built **Matrix Race**, a small benchmark that shows how much the
+parallel version actually gains over a plain serial loop. For small matrices, the answer is
+"nothing".
 
-Evaluate JSON expressions, inspect how work is distributed across a custom worker pool, and compare the engine with a direct serial implementation using **Matrix Race**.
+Java 17, Maven, Jackson, JUnit 5.
 
-Java 17 · Maven · Jackson · JUnit 5
+## Running it
 
-## Quick demo
+You need JDK 17+ and Maven 3.9+. The first build downloads the dependencies.
 
-The downloadable project includes a prebuilt JAR in `release/`. Install Java 17 or newer, open a terminal in this folder, then run:
-
-```powershell
-java -version
-java -jar release/matrixlab-1.0.0.jar solve 4 examples/example1.json result.json
-java -jar release/matrixlab-1.0.0.jar race 128 4 5 results 42
-```
-
-Open `results/matrix-race.html` in your browser. On Windows PowerShell:
-
-```powershell
-Start-Process .\results\matrix-race.html
-```
-
-You can also open `demo-preview/matrix-race.html` immediately to inspect an actual report generated during validation. Its measurements are specific to that run and machine.
-
-## Build from source
-
-Requirements: **JDK 17+** and **Maven 3.9+** on `PATH`. The first build downloads dependencies from Maven Central.
-
-```powershell
+```bash
 mvn clean verify
-java -jar target/matrixlab-1.0.0.jar --help
 java -jar target/matrixlab-1.0.0.jar solve 4 examples/example1.json result.json
-java -jar target/matrixlab-1.0.0.jar race 256 4 7 results 42
+java -jar target/matrixlab-1.0.0.jar race 128 4 5 results 42
 ```
 
-These commands also work in Bash. Build a fresh JAR after changing source code; the bundled release JAR is a snapshot of this version.
+The first command builds the jar and runs the tests. `solve` evaluates `examples/example1.json`
+with 4 worker threads. `race` writes `results/matrix-race.html` (plus CSV and JSON); open it in a
+browser.
 
-## Expression format
+If you just want to see what the report looks like, open `demo-preview/matrix-race.html`. It's a
+real run, saved as is.
+
+## Input format
+
+Each node is either a matrix (a list of rows) or an operator with operands:
 
 ```json
 {
@@ -49,75 +40,94 @@ These commands also work in Bash. Build a fresh JAR after changing source code; 
 }
 ```
 
-This computes `[[16]]`.
+That's `[1 2] × [3; 4] + [5]`, which gives `{"result": [[16]]}`.
 
-| Operator | Meaning | Operands |
+| Operator | Does | Operands |
 |---|---|---|
-| `+` | Element-wise matrix addition | Two or more, equal shapes |
-| `*` | Matrix multiplication | Two or more, compatible inner dimensions |
-| `-` | Unary negation | Exactly one |
-| `T` | Transpose | Exactly one |
+| `+` | element-wise addition | 2 or more, same shape |
+| `*` | matrix multiplication | 2 or more, compatible sizes |
+| `-` | negation | exactly 1 |
+| `T` | transpose | exactly 1 |
 
-Matrices must be non-empty, rectangular, and contain finite numbers. N-ary addition/multiplication are evaluated left-associatively without reordering operands. The result file contains `{"result": [[...]]}`. Invalid solves return a nonzero process exit code and attempt to write an error JSON file. The older CLI form `<workers> <input> <output>` remains supported.
+`+` and `*` with more than two operands are evaluated left to right, without reordering. Matrices have
+to be rectangular, non-empty and contain finite numbers. Bad input gives a non-zero exit code and an
+error JSON instead of a half-computed answer. The old course-style command line
+(`<workers> <input> <output>`) still works.
 
 ## Matrix Race
 
-```text
-race [matrixSize=128] [maxWorkers=4] [repetitions=5] [outputDirectory=results] [seed=42]
+```
+race [size=128] [maxWorkers=4] [repetitions=5] [outputDir=results] [seed=42]
 ```
 
-The default worker cap is the smaller of 4 and the JVM's reported processor count. Explicit worker counts are limited to 32, size to 1024, and repetitions to 100. Large experiments can take time and allocate substantial memory.
+It generates one seeded pair of square matrices. Then it multiplies them with a plain triple loop and with
+the engine using 1, 2, 4, ... workers. Each mode gets 3 warm-up runs, the order of the modes is shuffled each
+round, and the report shows the median time. Every result is checked against the serial one.
 
-- Generates one seeded pair of square matrices shared across modes.
-- Compares a direct serial triple-loop kernel with the actual expression engine using 1, 2, 4, ... workers, plus the requested maximum when needed.
-- Warms each mode three times and shuffles mode order each round using a seed.
-- Reports the median of measured runs, not the fastest run.
-- Uses a fresh expression tree for every evaluation because the engine resolves nodes in-place.
-- Verifies every output against the serial reference with relative/absolute tolerance.
-- Exports HTML, CSV, and JSON, including worker task counts, failures, and timing metrics.
+Here's the run that's saved in `demo-preview/` (128×128, 4 workers max):
 
-**Interpretation:** speedup = serial median / engine median. Below 1 means slower. Engine timing includes validation, matrix copies, locks, scheduling, arithmetic, and result assembly. It excludes worker startup, input generation, expression construction, numerical checks, and report file writes. The serial mode includes output allocation and arithmetic. This deliberately compares application-level costs; it does not isolate parallel arithmetic speedup.
+| Mode | Median (ms) |
+|---|---:|
+| serial loop | 1.65 |
+| engine, 1 worker | 4.85 |
+| engine, 2 workers | 3.68 |
+| engine, 4 workers | 3.68 |
 
-Worker task counts include warmups. Inputs and order are reproducible; timings and task allocation are affected by the OS and are not deterministic. This is an educational performance experiment, not a JMH microbenchmark or a universal speedup claim. Small matrices can favor serial execution.
+The engine loses. Its time includes validating the input, copying matrices, taking locks and
+handing tasks to threads, and at this size that costs more than the arithmetic. That's what I wanted
+the report to show honestly. It's one run on one machine, not a proper JMH benchmark, so don't read
+too much into the exact numbers.
 
-## Design
+## How it works
 
 ```mermaid
 flowchart TD
-    A[JSON expression] --> B[InputParser]
+    A[JSON] --> B[InputParser]
     B --> C[ComputationNode tree]
     C --> D[LinearAlgebraEngine]
     D --> E[TiredExecutor]
     E --> F[TiredThread workers]
-    F --> G[SharedMatrix and SharedVector]
+    F --> G[SharedMatrix / SharedVector]
 ```
 
-- **Expression tree:** recursive normalization preserves all operands; resolution turns completed operation nodes into matrix nodes.
-- **Custom executor:** blocking backpressure and a single-slot handoff per worker. Idle workers are prioritized by accumulated runtime multiplied by a seeded weight.
-- **Scheduling score:** “fatigue” is a simulated weighted-runtime score. It is not CPU utilization, temperature, or actual hardware fatigue.
-- **Completion:** workers update metrics before re-entering the priority queue. A batch tracks only its own accepted tasks and reports errors after those tasks finish.
-- **Memory:** vectors own their arrays; locks use `try/finally`. Reciprocal additions acquire locks in a stable order. Multiplication shares one read-only right-matrix snapshot across row tasks, avoiding per-scalar locking in the arithmetic loop.
-- **Lifecycle:** `AutoCloseable` supports reliable cleanup. Shutdown stops acceptance, drains work, and joins workers. Interrupted callers retain their interrupt status; accepted work drains before failure is reported.
+- **The tree.** `InputParser` turns the JSON into a tree of `ComputationNode`s. The engine finds a node
+  whose operands are ready, computes it, and replaces the node with the result, until only the root is left.
+- **The pool.** `TiredExecutor` is the custom executor from the assignment. Each worker has a "fatigue"
+  score (its total run time times a random weight), and the least tired idle worker gets the next task.
+  It's a made-up scheduling rule from the course, not real CPU load. Each worker takes one task at a
+  time, and callers block when every worker is busy.
+- **One operation, many tasks.** Each row of the output is a separate task. Multiplication takes one
+  read-only snapshot of the right-hand matrix and shares it across all row tasks, so the inner loop
+  doesn't lock anything.
+- **Locks.** Every `SharedVector` has a read/write lock. When two vectors are locked together they're
+  always locked in the same order (by id), so two additions going in opposite directions can't deadlock.
+  All unlocks happen in `finally`.
+- **Failures and shutdown.** If one task throws, the whole operation fails and the error reaches the
+  caller. The workers stay usable afterwards. `shutdown()` stops accepting work, finishes what was already
+  accepted, and joins the threads. The executor is `AutoCloseable`.
 
-See [architecture](docs/ARCHITECTURE.md), [changes](docs/CHANGES.md).
+## What I fixed in the second round
 
-## Tests
+The original submission worked on the course examples but had real bugs: n-ary operations weren't
+normalized all the way down the tree, a failed task could still produce a "successful" result, two
+additions in opposite directions could deadlock, and some ragged or empty matrices were accepted. Each
+of these has a regression test now. A few old tests had to change too. One of them expected ragged
+matrices to be accepted, and another one could pass without the exception it was testing for.
 
-`mvn test` runs JUnit 5 through Maven Surefire. Coverage includes supplied expression examples, malformed input, rectangular products, immutable operands, nested n-ary expressions, worker exceptions, reuse after failure, shutdown, interrupted callers, concurrent submissions, lock ordering, and report generation. See [validation](docs/VALIDATION.md) for the recorded run.
+`mvn test` runs a bit over 50 tests. They cover the original examples, bad input, worker exceptions,
+reusing the pool after a failure, shutdown, interrupted callers, lock ordering and the race report.
 
-## Scope and limitations
+## Limits
 
-- Operations within one expression are resolved sequentially; rows within an operation run concurrently. Independent expression branches are not scheduled as a DAG.
-- One engine serializes `run()` calls and mutates input trees. Do not share or mutate an input tree while it is being evaluated.
-- A failed expression may already have resolved earlier child nodes. The engine does not provide transactional rollback; create a fresh tree for a retry.
-- Matrix multiplication uses the conventional O(mkn) algorithm, with no BLAS, GPU, or cache tiling.
-- `submit()` is fire-and-forget and exposes failure counts in telemetry. Use `submitAll()` when the caller needs errors propagated.
-- Tasks that never return cannot be forcibly cancelled. Graceful shutdown waits for accepted tasks; it has no timeout. Nested blocking submissions from the pool's own workers are rejected.
-- The memory classes provide lock-based primitives. External callers must not mix structural loads/transposes with arbitrary operations on the same matrix and assume a whole-matrix transaction.
-- Matrix Race has no statistical confidence intervals or process forks. Use JMH/profiling before making performance claims.
+- Inside one expression, operations run one after another, and only the rows of each operation run in
+  parallel. Independent branches of the tree aren't scheduled at the same time.
+- The engine changes the input tree as it evaluates it. If an expression fails halfway, start again
+  with a fresh tree.
+- Multiplication is the textbook O(n³) loop. No BLAS, no tiling, no GPU.
+- A task that never returns can't be cancelled, and shutdown has no timeout.
 
-## Origins and attribution
+## Credits
 
-The original engine was a collaborative university project by **Guy Abramovich and Itay Erenreich**. This portfolio edition adds reliability fixes, regression tests, Matrix Race, a runnable distribution, and revised documentation. The modernization was developed with AI assistance; contributors should review and understand the changes before presenting them.
-
-The original submission instructions and personal identification numbers are excluded. Existing Java package names are retained for compatibility. See `NOTICE.md` for attribution. No new license or ownership rights are implied.
+The original engine was written by Guy Abramovich and Itay Erenreich for SPL at BGU. The second
+round of fixes, the tests and Matrix Race were done with help from AI tools. The Java package names
+(`spl.lae`, ...) are kept from the assignment.
